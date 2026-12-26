@@ -1030,7 +1030,8 @@ def draw_code():
         win.blit(glyph(lines[cy][cx], PAL[7]), (x, y))
 
 # --- Outils de formes ---
-TOOLS = [(n, pg.Rect(16 + i * 107, 408, 104, 30)) for i, n in enumerate(
+tool_font = pg.font.Font(None, 22)  # même largeur sur tous les systèmes
+TOOLS = [(n, pg.Rect(8 + i * 95, 408, 92, 30)) for i, n in enumerate(
     ["Crayon", "Ligne", "Lignes", "Rectangle", "Cercle", "Remplir", "Dégradé", "Forme"])]
 tool, filled = "Crayon", False
 points, drag = [], None  # sommets des lignes multi-points, départ d'un glisser
@@ -1247,7 +1248,7 @@ def draw_sprites():
         pg.draw.rect(win, PAL[8 if on else 5], r, border_radius=5)
         if name == "Forme":
             name = "Pleine" if filled else "Vide"
-        img = font.render(name, True, PAL[7])
+        img = tool_font.render(name, True, PAL[7])
         win.blit(img, img.get_rect(center=r.center))
     for i, c in enumerate(PAL):
         r = (416 + i % 4 * 44, 48 + i // 4 * 44, 42, 42)
@@ -1261,7 +1262,8 @@ def draw_sprites():
         img = font.render(["Sprites", "Icône"][i], True, PAL[7])
         win.blit(img, img.get_rect(center=r.center))
     label(f"{size} x {size}", 616, 74, INK)
-    label("molette : taille", 616, 112, INK)
+    label("molette :", 616, 112, INK)
+    label("taille", 616, 130, INK)
     if icon_mode:
         label("Aperçu de l'icône (noir = transparent)", 192, 450, INK)
         x = 192
