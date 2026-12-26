@@ -1,4 +1,4 @@
-name: console
+name: PapyPython
 on: [push, workflow_dispatch]
 jobs:
   build:
@@ -19,5 +19,6 @@ jobs:
       - run: python build.py
       - uses: actions/upload-artifact@v6
         with:
-          name: Papy_Python-${{ matrix.system }}
+          name: PapyPython-${{ matrix.system }}
           path: dist/
+
