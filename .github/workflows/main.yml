@@ -1,0 +1,23 @@
+name: console
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: windows, runner: windows-latest}
+          - {system: macos, runner: macos-latest}
+          - {system: linux, runner: ubuntu-22.04}
+          - {system: raspberry, runner: ubuntu-22.04-arm}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python build.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: console-${{ matrix.system }}
+          path: dist/
