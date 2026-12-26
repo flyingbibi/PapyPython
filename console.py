@@ -46,7 +46,7 @@ def draw():
 pg.mixer.pre_init(22050, -16, 1, 512)  # audio 16 bits
 pg.init()
 win = pg.display.set_mode((768, 768 + TOP))
-pg.display.set_caption("Console Python")
+pg.display.set_caption("Jeu" if PLAYER else "PapyPython")
 pg.key.set_repeat(300, 35)
 font = (pg.font.Font(None, 22) if PLAYER else
         pg.font.SysFont("consolas,dejavusansmono,couriernew", 18))
@@ -62,7 +62,10 @@ BASE = os.path.dirname(os.path.abspath(
 if getattr(sys, "frozen", False) and ".app/Contents/MacOS" in BASE:
     BASE = os.path.dirname(BASE.split(".app/Contents/MacOS")[0] + ".app")
 if not PLAYER and (not os.access(BASE, os.W_OK) or "AppTranslocation" in BASE):
-    BASE = os.path.join(os.path.expanduser("~"), "FantasyConsole")
+    BASE = os.path.join(os.path.expanduser("~"), "PapyPython")
+    old_base = os.path.join(os.path.expanduser("~"), "FantasyConsole")
+    if os.path.isdir(old_base) and not os.path.exists(BASE):
+        BASE = old_base  # garde les cartouches d'une version précédente
 CARTS = os.path.join(BASE, "carts")
 if not PLAYER:
     os.makedirs(CARTS, exist_ok=True)

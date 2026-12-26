@@ -8,8 +8,8 @@ os.chdir(ROOT)
 ENV = os.path.join(ROOT, ".venv-build")
 arm = platform.machine().lower() in ("aarch64", "arm64", "armv7l")
 mac, windows = sys.platform == "darwin", sys.platform == "win32"
-name = "console-" + ("macos" if mac else "windows" if windows
-                     else "raspberry" if arm else "linux")
+name = "PapyPython"
+system = "macos" if mac else "windows" if windows else "raspberry" if arm else "linux"
 
 # environnement isolé : rien n'est installé dans le Python du système
 venv.create(ENV, with_pip=True)
@@ -29,7 +29,7 @@ subprocess.check_call([
 
 if mac:  # une .app est un dossier : on la livre dans un seul zip
     app = os.path.join("dist", name + ".app")
-    subprocess.check_call(["ditto", "-c", "-k", "--keepParent", app, os.path.join("dist", name + ".zip")])
+    subprocess.check_call(["ditto", "-c", "-k", "--keepParent", app, os.path.join("dist", name + "-" + system + ".zip")])
     shutil.rmtree(app)
     shutil.rmtree(os.path.join("dist", name))
 shutil.rmtree("build", ignore_errors=True)
