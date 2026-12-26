@@ -19,5 +19,5 @@ jobs:
       - run: python build.py
       - uses: actions/upload-artifact@v6
         with:
-          name: console-${{ matrix.system }}
+          name: Papy_Python-${{ matrix.system }}
           path: dist/
