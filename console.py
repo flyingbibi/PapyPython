@@ -1030,8 +1030,8 @@ def draw_code():
         win.blit(glyph(lines[cy][cx], PAL[7]), (x, y))
 
 # --- Outils de formes ---
-tool_font = pg.font.Font(None, 22)  # même largeur sur tous les systèmes
-TOOLS = [(n, pg.Rect(8 + i * 95, 408, 92, 30)) for i, n in enumerate(
+tool_font = pg.font.Font(None, 20)  # même largeur sur tous les systèmes
+TOOLS = [(n, pg.Rect(24 + i * 90, 408, 84, 28)) for i, n in enumerate(
     ["Crayon", "Ligne", "Lignes", "Rectangle", "Cercle", "Remplir", "Dégradé", "Forme"])]
 tool, filled = "Crayon", False
 points, drag = [], None  # sommets des lignes multi-points, départ d'un glisser
