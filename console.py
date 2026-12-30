@@ -3,8 +3,13 @@ F1 code | F2 sprites | F3 son | F5 ou Ctrl+R lancer | Echap arrêter
 Ctrl+S sauvegarder | Ctrl+Z annuler | Ctrl+Y rétablir
 Attention : une cartouche est du code Python, n'ouvrez que les vôtres.
 """
-import array, asyncio, base64, builtins, functools, json, keyword, math, os, random, re, subprocess, sys, traceback
+import array, asyncio, base64, builtins, functools, io, json, keyword, math, os, random, re, subprocess, sys, traceback
 import shutil
+import struct
+import tarfile
+import tempfile
+import threading
+import zipfile
 import unicodedata
 import zlib
 from types import SimpleNamespace
@@ -14,9 +19,34 @@ except ImportError:  # premier lancement : installation automatique
     subprocess.check_call([sys.executable, "-m", "pip", "install", "pygame-ce"])
     import pygame as pg
 
-# un jeu exporté embarque game.cart : on le joue sans les éditeurs
 BUNDLE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-PLAYER = os.path.exists(os.path.join(BUNDLE, "game.cart"))
+WEB = sys.platform == "emscripten"
+MAGIC = b"PAPYGAM1"  # marque la fin d'un exécutable qui contient un jeu
+
+def embedded_game():
+    """Le projet contenu dans un jeu exporté, sinon None (on ouvre l'éditeur)."""
+    files = [os.path.join(BUNDLE, "game.cart")]
+    if getattr(sys, "frozen", False):
+        files.append(os.path.join(os.path.dirname(sys.executable), "..", "Resources", "game.cart"))
+    for file in files:
+        if os.path.isfile(file):
+            with open(file, "rb") as f:
+                return f.read()
+    if getattr(sys, "frozen", False):
+        with open(sys.executable, "rb") as f:
+            f.seek(0, 2)
+            end = f.tell()
+            f.seek(end - 16)
+            tail = f.read(16)
+            if tail[8:] == MAGIC:
+                size = struct.unpack("<Q", tail[:8])[0]
+                f.seek(end - 16 - size)
+                return f.read(size)
+    return None
+
+# un jeu exporté se joue sans les éditeurs
+GAME = embedded_game()
+PLAYER = GAME is not None
 TOP = 0 if PLAYER else 32  # hauteur de la barre d'onglets
 
 PAL = [(0,0,0),(29,43,83),(126,37,83),(0,135,81),(171,82,54),(95,87,79),
@@ -46,7 +76,12 @@ def draw():
 pg.mixer.pre_init(22050, -16, 1, 512)  # audio 16 bits
 pg.init()
 win = pg.display.set_mode((768, 768 + TOP))
-pg.display.set_caption("Jeu" if PLAYER else "PapyPython")
+title = "PapyPython"
+if PLAYER:
+    title = "Jeu"
+    if getattr(sys, "frozen", False):
+        title = os.path.splitext(os.path.basename(sys.executable))[0]
+pg.display.set_caption(title)
 pg.key.set_repeat(300, 35)
 font = (pg.font.Font(None, 22) if PLAYER else
         pg.font.SysFont("consolas,dejavusansmono,couriernew", 18))
@@ -57,6 +92,7 @@ icon_mode = False            # l'éditeur de sprites montre l'onglet Icône
 sprite_size = 16             # taille à retrouver en revenant aux sprites
 
 # dossier "carts" à côté de l'exécutable (ou de console.py)
+HOME_DIR = os.path.join(os.path.expanduser("~"), ".papypython")
 BASE = os.path.dirname(os.path.abspath(
     sys.executable if getattr(sys, "frozen", False) else __file__))
 if getattr(sys, "frozen", False) and ".app/Contents/MacOS" in BASE:
@@ -69,10 +105,17 @@ if not PLAYER and (not os.access(BASE, os.W_OK) or "AppTranslocation" in BASE):
 CARTS = os.path.join(BASE, "carts")
 if not PLAYER:
     os.makedirs(CARTS, exist_ok=True)
+    try:  # dossier choisi par l'utilisateur, s'il existe toujours
+        with open(os.path.join(HOME_DIR, "config.json"), encoding="utf-8") as f:
+            chosen_folder = json.load(f)["projects"]
+        if os.path.isdir(chosen_folder):
+            CARTS = chosen_folder
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
 path, lines = None, [""]
 typed, chosen = "", 0  # écran des cartouches
 
-mode, message = "code", "Ctrl+R pour lancer, Ctrl+S pour sauver"
+mode, message = "code", "Ctrl+R pour lancer"
 cx = cy = top = left = 0
 color, sprite = 8, 1
 color2 = 12  # deuxième couleur des dégradés
@@ -199,23 +242,31 @@ def draw_popup():
 
 # --- Barre de boutons ---
 BUTTONS = [(name, pg.Rect(4 + i * 127, 3, 123, 26)) for i, name in enumerate(
-    ["Ouvrir", "Sauver", "Code", "Sprites", "Son", "Lancer"])]
+    ["Ouvrir", "Code", "Sprites", "Son", "Export", "Lancer"])]
 
 def click_button(name):
     global mode, message, typing
     typing = False
     sugg.clear()
     cancel_shape()
-    if name != "Sauver":
-        stop_sfx()
+    stop_sfx()
+    close_popups()
     if name == "Ouvrir": show_carts()
+    elif name == "Export": mode = "export"
     elif name in ("Code", "Stop"): mode = "code"
     elif name == "Sprites": mode = "sprites"
     elif name == "Son": mode = "son"
     elif name == "Lancer": run()
     elif name == "Annuler": restore(undo, redo)
     elif name == "Rétablir": restore(redo, undo)
-    elif name == "Sauver": message = save()
+
+def fit_start(s, width):
+    """Raccourcit un texte trop long en gardant le début."""
+    if font.size(s)[0] <= width:
+        return s
+    while s and font.size(s + "...")[0] > width:
+        s = s[:-1]
+    return s + "..."
 
 def draw_toolbar():
     win.fill(PAL[1], (0, 0, 768, 32))
@@ -519,7 +570,11 @@ def cart_path(name):
     return os.path.join(CARTS, name + ".cart")
 
 def cart_list():
-    return sorted(f[:-5] for f in os.listdir(CARTS) if f.endswith(".cart"))
+    try:
+        names = os.listdir(CARTS)
+    except OSError:
+        return []
+    return sorted((f[:-5] for f in names if f.endswith(".cart")), key=str.lower)
 
 def load(name, source=None):
     """Charge la cartouche, ou en prépare une neuve si elle n'existe pas."""
@@ -571,175 +626,693 @@ def load(name, source=None):
     cancel_shape()
     cx = cy = top = left = 0
     sprite, path = 1, cart_path(name)
-    mode, message = "code", "Cartouche : " + name
+    mode, message = "code", "Projet : " + name
     return True
+
+# --- Projets ---
+CONFIG = os.path.join(HOME_DIR, "config.json")
+
+def set_projects_folder(folder):
+    """Change le dossier par défaut et s'en souvient au prochain lancement."""
+    global CARTS, scroll, chosen, message
+    save_current()
+    CARTS, scroll, chosen = folder, 0, 0
+    try:
+        os.makedirs(HOME_DIR, exist_ok=True)
+        with open(CONFIG, "w", encoding="utf-8") as f:
+            json.dump({"projects": folder}, f)
+    except OSError as e:
+        message = f"Dossier non mémorisé : {e}"
+        return
+    message = "Dossier des projets changé"
+
+def clean_name(name):
+    return re.sub(r"[^\w\- ]", "", name).strip()
+
+def current_name():
+    return os.path.basename(path)[:-5]
+
+def free_path(folder, name):
+    """Chemin qui n'écrase aucun fichier existant."""
+    target, n = os.path.join(folder, name + ".cart"), 2
+    while os.path.exists(target):
+        target = os.path.join(folder, f"{name} ({n}).cart")
+        n += 1
+    return target
+
+def save_current():
+    global message
+    result = save()
+    if result.startswith("Sauvegardé"):
+        return True
+    message = result
+    return False
+
+def open_project(name):
+    global mode, typed
+    typed = ""
+    if path == cart_path(name):
+        mode = "code"
+    elif save_current():
+        load(name)
+
+def open_file(source):
+    global path
+    if save_current() and load(os.path.basename(source)[:-5], source):
+        path = source  # Ctrl+S réécrit ce fichier, où qu'il soit
+
+def rename_project(old, new):
+    global path, message
+    new = clean_name(new)
+    if not new or new == old:
+        return
+    source, target = cart_path(old), cart_path(new)
+    if os.path.exists(target) and not os.path.samefile(source, target):
+        message = f"« {new} » existe déjà"
+        return
+    current = path == source
+    os.rename(source, target)
+    if current:
+        path = target
+    message = f"Renommé : {new}"
+
+def duplicate_project(name):
+    global message
+    if path == cart_path(name) and not save_current():
+        return
+    target = free_path(CARTS, name + " copie")
+    shutil.copy(cart_path(name), target)
+    message = "Copie créée : " + os.path.basename(target)[:-5]
+
+def delete_project(name):
+    """Déplace le projet dans la corbeille du dossier : rien n'est perdu."""
+    global message, mode
+    trash = os.path.join(CARTS, "_corbeille")
+    os.makedirs(trash, exist_ok=True)
+    current = path == cart_path(name)
+    shutil.move(cart_path(name), free_path(trash, name))
+    if current:
+        others = cart_list()
+        load(others[0] if others else "jeu")
+        mode = "carts"
+    message = f"{name} : déplacé dans _corbeille"
+
+def copy_project(name, folder):
+    global message
+    if path == cart_path(name) and not save_current():
+        return
+    target = free_path(folder, name)
+    shutil.copy(cart_path(name), target)
+    message = "Copié : " + target
+
+def save_as(folder):
+    """Le projet en cours est désormais enregistré dans ce dossier."""
+    global path, message
+    previous, path = path, free_path(folder, current_name())
+    if save_current():
+        message = "Sauvegardé ici : " + path
+    else:
+        path = previous
+
+def open_folder(folder):
+    """Montre un dossier dans l'explorateur du système."""
+    global message
+    try:
+        os.makedirs(folder, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(folder)
+        else:
+            tool = "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.Popen([tool, folder], env=system_env(),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        message = folder
+    except OSError:
+        message = "Dossier : " + folder
+
+# --- Écrans Ouvrir et Export : des zones cliquables ---
+menu = None     # (projet, position) : menu ouvert par un clic
+dialog = None   # renommer ou confirmer une suppression
+browser = None  # choix d'un dossier ou d'un fichier
+scroll = 0
+
+def close_popups():
+    global menu, dialog, browser
+    menu = dialog = browser = None
 
 def show_carts():
-    global mode, typed, chosen
-    mode, typed, chosen = "carts", "", 0
+    global mode, typed, chosen, scroll
+    close_popups()
+    mode, typed, chosen, scroll = "carts", "", 0, 0
 
-def open_selected():
-    """Sauve la cartouche en cours puis ouvre le nom tapé ou sélectionné."""
-    global message
-    names = cart_list()
-    name = re.sub(r"[^\w\- ]", "", typed).strip()
-    if not name and names:
-        name = names[min(chosen, len(names) - 1)]
-    if name:
-        result = save()
-        if result.startswith("Sauvegardé"):
-            load(name)
+def ask(kind, name):
+    global menu, dialog
+    menu, dialog = None, {"kind": kind, "name": name, "text": name}
+
+def confirm_dialog():
+    global dialog, message
+    d, dialog = dialog, None
+    try:
+        if d["kind"] == "rename":
+            rename_project(d["name"], d["text"])
         else:
-            message = result
+            delete_project(d["name"])
+    except OSError as e:
+        message = f"Impossible : {e}"
+
+def browse(purpose, name=None):
+    global menu, browser
+    menu = None
+    start = CARTS if os.path.isdir(CARTS) else os.path.expanduser("~")
+    browser = {"purpose": purpose, "name": name, "folder": os.path.abspath(start), "scroll": 0}
+
+def browser_entries():
+    """(libellé, chemin, est un dossier)"""
+    folder = browser["folder"]
+    parent = os.path.dirname(folder)
+    out = [(".. (dossier parent)", parent, True)] if parent != folder else []
+    if sys.platform == "win32" and parent == folder:  # autres lecteurs
+        out += [(f"{c}:", f"{c}:\\", True) for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                if os.path.exists(f"{c}:\\")]
+    try:
+        names = sorted(os.listdir(folder), key=str.lower)
+    except OSError:
+        return out
+    paths = [(n, os.path.join(folder, n)) for n in names if not n.startswith(".")]
+    out += [(n + os.sep, p, True) for n, p in paths if os.path.isdir(p)]
+    if browser["purpose"] == "openfile":
+        out += [(n, p, False) for n, p in paths if n.endswith(".cart") and os.path.isfile(p)]
+    return out
+
+def browser_pick(target, is_folder):
+    global browser
+    if is_folder:
+        browser.update(folder=target, scroll=0)
+    else:
+        browser = None
+        open_file(target)
+
+def browser_choose():
+    global browser, message
+    b, browser = browser, None
+    try:
+        if b["purpose"] == "projects": set_projects_folder(b["folder"])
+        elif b["purpose"] == "saveas": save_as(b["folder"])
+        else: copy_project(b["name"], b["folder"])
+    except OSError as e:
+        message = f"Impossible : {e}"
+
+def click_project(name, index, pos):
+    global menu, chosen
+    chosen = index
+    menu = (name, (min(pos[0], 768 - 230), min(pos[1], 768 - 160)))
+
+def menu_action(action, name):
+    global menu, message
+    menu = None
+    try:
+        if action == "Ouvrir": open_project(name)
+        elif action == "Renommer": ask("rename", name)
+        elif action == "Dupliquer": duplicate_project(name)
+        elif action == "Copier vers...": browse("copyto", name)
+        else: ask("delete", name)
+    except OSError as e:
+        message = f"Impossible : {e}"
+
+def fit(s, width):
+    """Raccourcit un texte trop long en gardant la fin."""
+    if font.size(s)[0] <= width:
+        return s
+    while s and font.size("..." + s)[0] > width:
+        s = s[1:]
+    return "..." + s
+
+# chaque élément : (rectangle, texte, action, style)
+def carts_items():
+    items = []
+    def add(r, t, action=None, style="text"):
+        items.append((pg.Rect(r), t, action, style))
+    if browser:
+        titles = {"projects": "Choisir le dossier des projets", "saveas": "Enregistrer le projet dans...",
+                  "copyto": "Copier le projet vers...", "openfile": "Ouvrir un fichier .cart"}
+        add((16, 44, 736, 24), titles[browser["purpose"]])
+        add((16, 72, 736, 24), fit(browser["folder"], 720), None, "dim")
+        entries = browser_entries()
+        first = browser["scroll"] = max(0, min(browser["scroll"], len(entries) - 24))
+        for i, (title, target, is_folder) in enumerate(entries[first:first + 24]):
+            add((16, 106 + i * 25, 736, 24), title,
+                lambda t=target, d=is_folder: browser_pick(t, d), "row")
+        if browser["purpose"] != "openfile":
+            add((16, 724, 240, 32), "Choisir ce dossier", browser_choose, "button")
+        add((268, 724, 140, 32), "Annuler", close_popups, "button")
+        return items
+    add((16, 44, 736, 24), "Nouveau projet : tape un nom puis Entrée")
+    add((16, 70, 736, 24), typed + "_", None, "input")
+    for i, (t, action) in enumerate([
+            ("Ouvrir le dossier", lambda: open_folder(CARTS)),
+            ("Changer de dossier", lambda: browse("projects")),
+            ("Ouvrir un fichier", lambda: browse("openfile")),
+            ("Enregistrer sous", lambda: browse("saveas"))]):
+        add((16 + i * 186, 104, 178, 30), t, action, "button")
+    add((16, 144, 736, 24), "Dossier : " + fit(CARTS, 640), None, "dim")
+    names = cart_list()
+    for i, name in enumerate(names[scroll:scroll + 23]):
+        index = scroll + i
+        here = path == cart_path(name)
+        add((16, 176 + i * 25, 736, 24), name + ("   (en cours)" if here else ""),
+            lambda n=name, k=index: click_project(n, k, pg.mouse.get_pos()),
+            "selected" if index == chosen else "row")
+    if not names:
+        add((16, 176, 736, 24), "Aucun projet dans ce dossier.", None, "dim")
+    add((16, 748, 736, 20), "Clic sur un projet : ouvrir, renommer, supprimer...", None, "dim")
+    if menu:
+        name, (x, y) = menu
+        items = [(r, t, None, s) for r, t, _, s in items]  # le menu seul répond
+        for i, action in enumerate(["Ouvrir", "Renommer", "Dupliquer", "Copier vers...", "Supprimer"]):
+            add((x, y + i * 31, 220, 30), action,
+                lambda a=action, n=name: menu_action(a, n), "button")
+    if dialog:
+        items = [(r, t, None, s) for r, t, _, s in items]
+        add((134, 290, 500, 190), "", None, "panel")
+        if dialog["kind"] == "rename":
+            add((154, 310, 460, 24), "Nouveau nom :")
+            add((154, 350, 460, 28), dialog["text"] + "_", None, "input")
+            yes = "Renommer"
+        else:
+            add((154, 310, 460, 24), fit(f"Supprimer « {dialog['name']} » ?", 460))
+            add((154, 350, 460, 24), "Il sera déplacé dans _corbeille.", None, "dim")
+            yes = "Supprimer"
+        add((154, 420, 220, 36), yes, confirm_dialog, "button")
+        add((394, 420, 220, 36), "Annuler", close_popups, "button")
+    return items
+
+def draw_items(items):
+    mouse_pos = pg.mouse.get_pos()
+    for r, t, action, style in items:
+        hover = action is not None and r.collidepoint(mouse_pos)
+        if style == "button":
+            pg.draw.rect(win, PAL[8 if hover else 5], r, border_radius=6)
+            small = font.size(t)[0] > r.w - 10  # police étroite si besoin
+            img = (tool_font if small else font).render(t, True, PAL[7])
+            win.blit(img, img.get_rect(center=r.center))
+            continue
+        if style == "panel":
+            pg.draw.rect(win, PAL[1], r, border_radius=8)
+            pg.draw.rect(win, PAL[7], r, 2, border_radius=8)
+            continue
+        if style in ("input", "selected") or (style == "row" and hover):
+            win.fill(PAL[5] if style != "input" else PAL[0], r)
+        label(t, r.x + 4, r.y + 2, {"dim": 6, "input": 10}.get(style, 7))
+
+def ui_items():
+    return carts_items() if mode == "carts" else export_items()
+
+def ui_click(pos):
+    global menu
+    for r, t, action, style in reversed(ui_items()):
+        if action and r.collidepoint(pos):
+            action()
+            return
+    menu = None  # clic en dehors du menu : il se ferme
+
+def draw_carts():
+    draw_items(carts_items())
+
+def draw_export():
+    draw_items(export_items())
+
+def ui_wheel(step):
+    global scroll
+    if browser:
+        browser["scroll"] = max(0, browser["scroll"] - step * 3)
+    elif mode == "carts" and not (menu or dialog):
+        scroll = max(0, min(scroll - step * 3, len(cart_list()) - 23))
 
 def carts_key(k):
-    global typed, chosen
-    n = len(cart_list())
-    if k in (pg.K_RETURN, pg.K_KP_ENTER): open_selected()
-    elif k == pg.K_BACKSPACE: typed = typed[:-1]
-    elif k == pg.K_UP: chosen = max(0, chosen - 1)
-    elif k == pg.K_DOWN: chosen = max(0, min(n - 1, chosen + 1))
+    global typed, chosen, scroll
+    if k == pg.K_ESCAPE:
+        close_popups()
+    elif dialog:
+        if k in (pg.K_RETURN, pg.K_KP_ENTER): confirm_dialog()
+        elif k == pg.K_BACKSPACE: dialog["text"] = dialog["text"][:-1]
+    elif not (menu or browser):
+        names = cart_list()
+        if k in (pg.K_RETURN, pg.K_KP_ENTER):
+            name = clean_name(typed)
+            if name or names:
+                open_project(name or names[min(chosen, len(names) - 1)])
+        elif k == pg.K_BACKSPACE: typed = typed[:-1]
+        elif k == pg.K_DELETE and names: ask("delete", names[min(chosen, len(names) - 1)])
+        elif k in (pg.K_UP, pg.K_DOWN):
+            chosen = max(0, min(len(names) - 1, chosen + (1 if k == pg.K_DOWN else -1)))
+            scroll = max(min(scroll, chosen), chosen - 22)
+
+def carts_text(t):
+    global typed
+    if dialog and dialog["kind"] == "rename":
+        dialog["text"] = (dialog["text"] + t)[:40]
+    elif not (menu or dialog or browser):
+        typed = (typed + t)[:40]
 
 # --- Export ---
-EXPORTS = [(k, pg.Rect(320 + i * 107, 108, 103, 30))
-           for i, k in enumerate(["Windows", "macOS", "Linux", "HTML"])]
+# Un jeu exporté = le « lecteur » (PapyPython lui-même) + le projet ajouté dedans.
+KINDS = ["HTML", "Windows", "macOS", "Linux"]
 HOST = {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "Linux")
-job = None  # export en cours : (processus, dossier du résultat)
+PLAYERS = {"HTML": "web.zip", "Windows": "PapyPython.exe",
+           "macOS": "PapyPython-macos.zip", "Linux": "PapyPython"}
+job = None          # export en cours (fil d'exécution)
+export_status = ""
+export_log = ""
 
-# .app zippée sur macOS, fichier unique ailleurs
-WORKFLOW = """name: executables
-on: [push, workflow_dispatch]
-jobs:
-  build:
-    strategy:
-      matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: pip install pygame-ce pyinstaller
-      - if: runner.os != 'macOS'
-        run: pyinstaller --onefile --windowed --add-data "game.cart:." --name jeu main.py
-      - if: runner.os == 'macOS'
-        run: |
-          pyinstaller --onedir --windowed --add-data "game.cart:." --name jeu main.py
-          cd dist && ditto -c -k --keepParent jeu.app jeu-mac.zip && rm -rf jeu jeu.app
-      - uses: actions/upload-artifact@v6
-        with:
-          name: jeu-${{ matrix.os }}
-          path: dist/
-"""
-
-def write_icon(target):
-    """Enregistre l'icône en PNG 512x512 ; False si elle est vide."""
-    if os.path.exists(target):
-        os.remove(target)
-    if not any(pg.image.tobytes(icon, "RGB")):
-        return False
-    big = pg.transform.scale(icon, (512, 512))
-    big.set_colorkey(PAL[0])
-    out = pg.Surface((512, 512), pg.SRCALPHA)
-    out.blit(big, (0, 0))
-    pg.image.save(out, target)
-    return True
+def system_env():
+    """Environnement normal pour lancer un autre programme depuis l'application."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        env.pop("LD_LIBRARY_PATH", None)
+        if original:
+            env["LD_LIBRARY_PATH"] = original
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 def find_python():
-    """(interpréteur, environnement) pour construire les exports, ou (None, None)."""
-    env = dict(os.environ)
     if not getattr(sys, "frozen", False):
-        return sys.executable, env
-    # restaure les bibliothèques système modifiées par PyInstaller (Linux)
-    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
-    env.pop("LD_LIBRARY_PATH", None)
-    if original:
-        env["LD_LIBRARY_PATH"] = original
-    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    where = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", env.get("PATH", "")])
-    return shutil.which("python3", path=where) or shutil.which("python", path=where), env
+        return sys.executable
+    where = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")])
+    return shutil.which("python3", path=where) or shutil.which("python", path=where)
+
+def source_file():
+    if getattr(sys, "frozen", False):
+        return os.path.join(BUNDLE, "console.py")
+    return os.path.abspath(__file__)
+
+def cache_dir():
+    """Lecteurs construits sur cet ordinateur, refaits si PapyPython change."""
+    with open(source_file(), "rb") as f:
+        return os.path.join(HOME_DIR, "players", format(zlib.crc32(f.read()), "08x"))
+
+def valid_player(kind, file):
+    if kind == "macOS" and os.path.isdir(file):
+        return True
+    if not os.path.isfile(file):
+        return False
+    if kind in ("HTML", "macOS"):
+        return zipfile.is_zipfile(file)
+    with open(file, "rb") as f:
+        head = f.read(20)
+    if kind == "Windows":
+        return head[:2] == b"MZ"
+    return head[:4] == b"\x7fELF"
+
+def find_player(kind):
+    """Chemin d'un lecteur déjà disponible, ou None."""
+    if getattr(sys, "frozen", False) and kind == HOST:
+        if kind != "macOS":
+            return sys.executable
+        if ".app/Contents/MacOS" in sys.executable:
+            return sys.executable.split(".app/Contents/MacOS")[0] + ".app"
+    for folder in (os.path.join(BASE, "players"), os.path.join(BUNDLE, "players"), cache_dir()):
+        file = os.path.join(folder, PLAYERS[kind])
+        if valid_player(kind, file):
+            return file
+    return None
+
+def player_status(kind):
+    if find_player(kind):
+        return "prêt"
+    if kind in (HOST, "HTML"):
+        if find_python():
+            return "préparé au 1er export (internet requis)"
+        return "installe Python (python.org)"
+    return "manque : players/" + PLAYERS[kind]
+
+def build_player(kind, log):
+    """Construit une fois le lecteur de ce système (ou le lecteur web)."""
+    python = find_python()
+    if not python:
+        raise RuntimeError("Python introuvable (python.org)")
+    def call(*args, cwd=None):
+        log.write("$ " + " ".join(args) + "\n")
+        log.flush()
+        subprocess.check_call(list(args), stdout=log, stderr=subprocess.STDOUT,
+                              env=system_env(), cwd=cwd, timeout=600)
+    # environnement isolé : fonctionne aussi avec Homebrew et Raspberry Pi
+    venv = os.path.join(HOME_DIR, "venv")
+    exe = os.path.join(venv, "Scripts", "python.exe") if HOST == "Windows" else os.path.join(venv, "bin", "python")
+    if not os.path.exists(exe):
+        call(python, "-m", "venv", venv)
+    tools = ["pygbag"] if kind == "HTML" else ["pygame-ce", "pyinstaller"]
+    call(exe, "-m", "pip", "install", *tools)
+    out = cache_dir()
+    os.makedirs(out, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        if kind == "HTML":
+            app = os.path.join(tmp, "papygame")
+            os.makedirs(app)
+            shutil.copy(source_file(), os.path.join(app, "main.py"))
+            with open(os.path.join(app, "game.cart"), "w") as f:
+                f.write("{}")  # remplacé à chaque export
+            picture = os.path.join(os.path.dirname(source_file()), "icon.png")
+            extra = ["--icon", picture] if os.path.exists(picture) else []
+            call(exe, "-m", "pygbag", *extra, "--build", app)
+            shutil.make_archive(os.path.join(out, "web"), "zip", os.path.join(app, "build", "web"))
+        else:
+            mac = kind == "macOS"
+            args = [exe, "-m", "PyInstaller", "--noconfirm", "--windowed",
+                    "--onedir" if mac else "--onefile", "--name", "PapyPython",
+                    "--distpath", os.path.join(tmp, "dist"), "--workpath", os.path.join(tmp, "work"),
+                    "--specpath", tmp]
+            icon_file = os.path.join(os.path.dirname(source_file()), "icon.icns" if mac else "icon.ico")
+            if kind != "Linux" and os.path.exists(icon_file):
+                args += ["--icon", icon_file]
+            call(*args, source_file())
+            if mac:
+                call("ditto", "-c", "-k", "--keepParent", os.path.join(tmp, "dist", "PapyPython.app"),
+                     os.path.join(out, PLAYERS[kind]))
+            else:
+                shutil.copy(os.path.join(tmp, "dist", PLAYERS[kind]), os.path.join(out, PLAYERS[kind]))
+    return os.path.join(out, PLAYERS[kind])
+
+def icon_pngs():
+    """L'icône du projet en PNG à plusieurs tailles, ou {} si elle est vide."""
+    if not any(pg.image.tobytes(icon, "RGB")):
+        return {}
+    out = {}
+    for n in (16, 24, 32, 48, 64, 128, 256, 512):
+        big = pg.transform.scale(icon, (n, n))
+        big.set_colorkey(PAL[0])  # le noir devient transparent
+        clear = pg.Surface((n, n), pg.SRCALPHA)
+        clear.blit(big, (0, 0))
+        buffer = io.BytesIO()
+        pg.image.save(clear, buffer, "icon.png")
+        out[n] = buffer.getvalue()
+    return out
+
+def icns_bytes(pngs):
+    """Icône macOS : une suite de blocs PNG."""
+    kinds = {b"icp4": 16, b"icp5": 32, b"ic07": 128, b"ic08": 256, b"ic09": 512}
+    body = b"".join(k + struct.pack(">I", len(pngs[n]) + 8) + pngs[n] for k, n in kinds.items())
+    return b"icns" + struct.pack(">I", len(body) + 8) + body
+
+def patch_exe_icon(data, pngs):
+    """Remplace sur place les images d'icône d'un .exe Windows."""
+    data = bytearray(data)
+    u16 = lambda o: struct.unpack_from("<H", data, o)[0]
+    u32 = lambda o: struct.unpack_from("<I", data, o)[0]
+    pe = u32(0x3C)
+    optional = pe + 24
+    directories = optional + (112 if u16(optional) == 0x20B else 96)
+    table = optional + u16(pe + 20)
+    sections = [(u32(table + i * 40 + 12), u32(table + i * 40 + 8), u32(table + i * 40 + 20))
+                for i in range(u16(pe + 6))]
+    def offset(rva):
+        return next(raw + rva - start for start, size, raw in sections if start <= rva < start + size)
+    if not u32(directories + 16):  # aucune ressource dans ce fichier
+        return bytes(data)
+    root = offset(u32(directories + 16))
+    def entries(at):
+        count = u16(at + 12) + u16(at + 14)
+        return [(u32(at + 16 + i * 8), u32(at + 20 + i * 8) & 0x7FFFFFFF) for i in range(count)]
+    def leaves(kind):
+        """numéro -> position de la description des données (une par ressource)."""
+        for ident, sub in entries(root):
+            if ident == kind:
+                return {n: root + entries(root + d)[0][1] for n, d in entries(root + sub)}
+        return {}
+    images = leaves(3)  # RT_ICON
+    for leaf in leaves(14).values():  # RT_GROUP_ICON
+        group = offset(u32(leaf))
+        for i in range(u16(group + 4)):
+            e = group + 6 + i * 14
+            size, ident = data[e] or 256, u16(e + 12)
+            png = pngs.get(size)
+            if not png or ident not in images:
+                continue
+            desc = images[ident]
+            start, room = offset(u32(desc)), u32(desc + 4)
+            if len(png) <= room:
+                data[start:start + room] = png + bytes(room - len(png))
+                struct.pack_into("<I", data, desc + 4, len(png))
+                struct.pack_into("<HHI", data, e + 4, 1, 32, len(png))
+    return bytes(data)
+
+def replace_in_tar(content, cart):
+    inner = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as a, tarfile.open(fileobj=inner, mode="w:gz") as b:
+        for entry in a.getmembers():
+            data = a.extractfile(entry).read() if entry.isfile() else None
+            if entry.name.endswith("game.cart"):
+                data, entry.size = cart, len(cart)
+            b.addfile(entry, None if data is None else io.BytesIO(data))
+    return inner.getvalue()
+
+def inject(kind, template, name, cart, pngs, out):
+    """Fabrique le jeu final à partir d'un lecteur et du projet."""
+    if kind in ("Windows", "Linux"):
+        with open(template, "rb") as f:
+            data = f.read()
+        if data.endswith(MAGIC):  # le lecteur contient déjà un jeu : on le retire
+            data = data[:-16 - struct.unpack("<Q", data[-16:-8])[0]]
+        if kind == "Windows" and pngs:
+            try:
+                data = patch_exe_icon(data, pngs)
+            except (struct.error, IndexError, KeyError, StopIteration):
+                pass  # icône d'origine conservée, le jeu reste valable
+        target = os.path.join(out, name + (".exe" if kind == "Windows" else ""))
+        with open(target, "wb") as f:
+            f.write(data + cart + struct.pack("<Q", len(cart)) + MAGIC)
+        os.chmod(target, 0o755)
+    elif kind == "HTML":
+        target = os.path.join(out, name + "-web.zip")
+        with zipfile.ZipFile(template) as src, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as dst:
+            for item in src.infolist():
+                content = src.read(item)
+                if item.filename.endswith(".apk"):
+                    inner = io.BytesIO()
+                    with zipfile.ZipFile(io.BytesIO(content)) as a, zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as b:
+                        for entry in a.infolist():
+                            is_cart = entry.filename.endswith("game.cart")
+                            b.writestr(entry, cart if is_cart else a.read(entry))
+                    content = inner.getvalue()
+                elif item.filename.endswith(".tar.gz"):  # seconde copie du jeu
+                    content = replace_in_tar(content, cart)
+                elif item.filename == "favicon.png" and pngs:
+                    content = pngs[64]
+                dst.writestr(item, content)
+    elif os.path.isdir(template):  # macOS, depuis un Mac
+        target = os.path.join(out, name + "-mac.zip")
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, name + ".app")
+            shutil.copytree(template, app, symlinks=True)
+            resources = os.path.join(app, "Contents", "Resources")
+            with open(os.path.join(resources, "game.cart"), "wb") as f:
+                f.write(cart)
+            for file in os.listdir(resources):
+                if file.endswith(".icns") and pngs:
+                    with open(os.path.join(resources, file), "wb") as f:
+                        f.write(icns_bytes(pngs))
+            subprocess.call(["xattr", "-cr", app])
+            subprocess.check_call(["codesign", "--force", "--deep", "-s", "-", app])
+            subprocess.check_call(["ditto", "-c", "-k", "--keepParent", app, target])
+    else:  # macOS, depuis Windows ou Linux : on réécrit le zip
+        target = os.path.join(out, name + "-mac.zip")
+        with zipfile.ZipFile(template) as src, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as dst:
+            app = None
+            for item in src.infolist():
+                top, _, rest = item.filename.partition("/")
+                if not top.endswith(".app"):
+                    continue
+                app, content = top, src.read(item)
+                if rest.startswith("Contents/Resources/") and rest.endswith(".icns") and pngs:
+                    content = icns_bytes(pngs)
+                if rest == "Contents/Resources/game.cart":
+                    continue
+                item.filename = name + ".app/" + rest
+                dst.writestr(item, content)  # garde droits et liens symboliques
+            if app is None:
+                raise RuntimeError("lecteur macOS invalide")
+            info = zipfile.ZipInfo(name + ".app/Contents/Resources/game.cart")
+            info.external_attr = 0o100644 << 16
+            dst.writestr(info, cart)
+    return target
+
+def export_worker(kind, name, cart, pngs, out):
+    global export_status, message
+    try:
+        with open(export_log, "w", encoding="utf-8") as log:
+            try:
+                template = find_player(kind)
+                if not template:
+                    if kind not in (HOST, "HTML"):
+                        raise RuntimeError(f"ajoute players/{PLAYERS[kind]} (voir GitHub Actions)")
+                    export_status = f"{kind} : préparation du lecteur, quelques minutes..."
+                    template = build_player(kind, log)
+                target = inject(kind, template, name, cart, pngs, out)
+                export_status = "Terminé : " + os.path.basename(target)
+            except Exception as e:
+                traceback.print_exc(file=log)
+                export_status = f"Échec {kind} : {e}"
+    except OSError as e:
+        export_status = f"Échec {kind} : {e}"
+    message = export_status
 
 def export(kind):
-    global job, message
-    if job:
+    global job, export_status, export_log, message
+    if job and job.is_alive():
         message = "Un export est déjà en cours"
         return
-    python, env = find_python()
-    if not python:
-        message = "Pour exporter, installe Python (python.org)"
-        return
-    message = save()
-    if not message.startswith("Sauvegardé"):
+    if not save_current():
         return
     try:
-        out = os.path.join(BASE, "export", os.path.basename(path)[:-5])
-        src = os.path.join(out, "web") if kind == "HTML" else out
-        os.makedirs(src, exist_ok=True)
-        source = (os.path.join(BUNDLE, "console.py") if getattr(sys, "frozen", False)
-                  else os.path.abspath(__file__))
-        shutil.copy(source, os.path.join(src, "main.py"))
-        shutil.copy(path, os.path.join(src, "game.cart"))
-        # pygbag utilise favicon.png, PyInstaller reçoit icon.png
-        png = os.path.join(src, "favicon.png" if kind == "HTML" else "icon.png")
-        has_icon = write_icon(png)
-        if kind == "HTML":
-            package, args = "pygbag", ["pygbag", "--build", src]
-            web = os.path.join(src, "build", "web")
-            result = os.path.join(out, "jeu-web.zip")
-            after = f"shutil.make_archive({result[:-4]!r}, 'zip', {web!r})\n"
-        else:  # PyInstaller ne construit que pour le système courant
-            workflows = os.path.join(src, ".github", "workflows")
-            os.makedirs(workflows, exist_ok=True)
-            with open(os.path.join(workflows, "build.yml"), "w") as f:
-                flow = WORKFLOW
-                if has_icon:  # Pillow convertit le PNG en .ico ou .icns
-                    flow = flow.replace("pygame-ce pyinstaller", "pygame-ce pyinstaller pillow")
-                    flow = flow.replace("--name jeu", '--icon icon.png --add-data "icon.png:." --name jeu')
-                f.write(flow)
-            if kind != HOST:
-                message = f"{kind} : envoie export/{os.path.basename(out)} sur GitHub"
-                return
-            work, spec = os.path.join(out, "work"), os.path.join(out, "jeu.spec")
-            after = f"shutil.rmtree({work!r}); os.remove({spec!r})\n"
-            result = os.path.join(out, "jeu.exe" if kind == "Windows" else "jeu")
-            if kind == "macOS":  # une .app est un dossier : on la zippe
-                app, folder = os.path.join(out, "jeu.app"), os.path.join(out, "jeu")
-                result = os.path.join(out, "jeu-mac.zip")
-                after += ("subprocess.check_call(['ditto', '-c', '-k', '--keepParent', "
-                          f"{app!r}, {result!r}])\n"
-                          f"shutil.rmtree({app!r}); shutil.rmtree({folder!r})\n")
-            package = "pyinstaller"
-            args = ["PyInstaller", "--noconfirm", "--windowed",
-                    "--onedir" if sys.platform == "darwin" else "--onefile",
-                    "--add-data", os.path.join(src, "game.cart") + os.pathsep + ".",
-                    "--distpath", out, "--workpath", work,
-                    "--specpath", src, "--name", "jeu", os.path.join(src, "main.py")]
-            if has_icon:
-                package = "pyinstaller pillow"
-                args[-1:-1] = ["--icon", png, "--add-data", png + os.pathsep + "."]
-        script = ("import os, shutil, subprocess, sys\n"
-                  f"subprocess.check_call([sys.executable, '-m', 'pip', 'install'] + {package.split()!r})\n"
-                  f"subprocess.check_call([sys.executable, '-m'] + {args!r})\n" + after)
-        with open(os.path.join(out, "export.log"), "w") as log:
-            job = (subprocess.Popen([python, "-c", script], env=env,
-                                    stdout=log, stderr=subprocess.STDOUT), result)
-        message = "Export en cours (quelques minutes)..."
+        name = current_name()
+        out = os.path.join(BASE, "export", name)
+        os.makedirs(out, exist_ok=True)
+        with open(path, "rb") as f:
+            cart = f.read()
+        export_log = os.path.join(out, "export.log")
+        export_status = message = f"Export {kind} en cours..."
+        job = threading.Thread(target=export_worker,
+                               args=(kind, name, cart, icon_pngs(), out), daemon=True)
+        job.start()
     except OSError as e:
-        message = f"Échec de l'export : {e}"
+        export_status = message = f"Échec de l'export : {e}"
 
-def check_export():
-    global job, message
-    if job and job[0].poll() is not None:
-        where = os.path.relpath(job[1], BASE)
-        message = ("Export terminé : " + where if job[0].returncode == 0
-                   else "Échec de l'export, voir export.log")
-        job = None
+def export_items():
+    items = []
+    def add(r, t, action=None, style="text"):
+        items.append((pg.Rect(r), t, action, style))
+    add((24, 52, 720, 24), fit(f"Exporter le projet « {current_name()} »", 700))
+    for i, kind in enumerate(KINDS):
+        y = 100 + i * 62
+        add((24, y, 170, 46), kind, lambda k=kind: export(k), "button")
+        add((214, y + 12, 540, 24), player_status(kind), None, "dim")
+    add((24, 366, 300, 34), "Ouvrir le dossier d'export",
+        lambda: open_folder(os.path.join(BASE, "export", current_name())), "button")
+    add((24, 414, 720, 24), fit(os.path.join(BASE, "export", current_name()), 700), None, "dim")
+    add((24, 456, 720, 24), fit(export_status, 700), None, "input")
+    if export_status.startswith(("Échec", "Export")) or "préparation" in export_status:
+        try:
+            with open(export_log, encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-3000:].splitlines()[-8:]
+        except OSError:
+            tail = []
+        for i, line in enumerate(tail):
+            add((24, 492 + i * 22, 720, 22), fit(line, 700), None, "dim")
+    add((24, 700, 720, 24), "HTML : mettre le zip en ligne (itch.io, par exemple).", None, "dim")
+    add((24, 724, 720, 24), "Windows, macOS : jeux non signés, un avertissement s'affiche.", None, "dim")
+    return items
 
 async def play():
     """Lecteur des jeux exportés (asynchrone pour le navigateur)."""
-    if load("game", os.path.join(BUNDLE, "game.cart")):
-        run()
+    with tempfile.TemporaryDirectory() as tmp:
+        cart = os.path.join(tmp, "game.cart")
+        with open(cart, "wb") as f:
+            f.write(GAME)
+        if load("game", cart):
+            if any(pg.image.tobytes(icon, "RGB")) and not WEB:
+                picture = icon.copy()
+                picture.set_colorkey(PAL[0])
+                pg.display.set_icon(picture)
+            run()
     clock = pg.time.Clock()
     while True:
         for e in pg.event.get():
@@ -763,22 +1336,6 @@ async def play():
         pg.display.flip()
         clock.tick(30)
         await asyncio.sleep(0)
-
-def draw_carts():
-    label("Exporter vers :", 320, 84, 6)
-    for kind, r in EXPORTS:
-        pg.draw.rect(win, PAL[5], r, border_radius=5)
-        img = font.render(kind, True, PAL[7])
-        win.blit(img, img.get_rect(center=r.center))
-    label("Nouvelle cartouche (tape un nom puis Entrée) :", 16, 48, 6)
-    label(typed + "_", 16, 74, 10)
-    label("Ou clique sur une cartouche :", 16, 116, 6)
-    first = max(0, chosen - 24)
-    for i, name in enumerate(cart_list()[first:first + 25]):
-        y = 144 + i * 24
-        if first + i == chosen:
-            win.fill(PAL[5], (12, y - 2, 744, 24))
-        label(name[:70], 20, y)
 
 def save():
     pixels = base64.b64encode(zlib.compress(pg.image.tobytes(sheet, "RGB"))).decode()
@@ -1283,8 +1840,8 @@ def draw_sprites():
              size // 16 * 19 + 1, size // 16 * 19 + 1)
         pg.draw.rect(win, PAL[7], r, 2)
         label(f"sprite {sprite}", 616, 48, INK)
-    label("clic droit sur", 616, 150, INK)
-    label("la palette :", 616, 170, INK)
+    label("clic droit", 616, 150, INK)
+    label("palette :", 616, 170, INK)
     label("2e couleur", 616, 190, INK)
 
 def place_cursor(pos):
@@ -1318,15 +1875,7 @@ def mouse(pos, buttons):
     x, y = pos
     typing = False
     sugg.clear()
-    hit = [k for k, r in EXPORTS if r.collidepoint(pos)]
-    if mode == "carts" and buttons[0] and hit:
-        export(hit[0])
-    elif mode == "carts" and buttons[0] and y >= 142:
-        i = max(0, chosen - 24) + (y - 142) // 24
-        if i < len(cart_list()):
-            chosen, typed = i, ""
-            open_selected()
-    elif mode == "sprites":
+    if mode == "sprites":
         if 16 <= x < 368 and 48 <= y < 400:
             ox, oy = origin()
             cx_, cy_ = cell(pos)
@@ -1353,25 +1902,25 @@ def mouse(pos, buttons):
         elif not pg.key.get_mods() & pg.KMOD_SHIFT or anchor is None:
             anchor = (cy, cx)
 
-png = os.path.join(BUNDLE, "icon.png")
-if os.path.exists(png):
-    pg.display.set_icon(pg.image.load(png))  # icône de la fenêtre
-
 if PLAYER:
     asyncio.run(play())
-    sys.exit()
-
-start = sys.argv[1].removesuffix(".cart") if len(sys.argv) > 1 else "jeu"
-start = os.path.basename(start)
-old = "jeu.cart"
-legacy = start == "jeu" and not os.path.exists(cart_path(start)) and os.path.exists(old)
-if not load(start, old if legacy else None):
-    error = message
-    load("recuperation")
-    message = error
+    if not WEB:  # dans le navigateur, la boucle continue après cette ligne
+        sys.exit()
+else:
+    png = os.path.join(BUNDLE, "icon.png")
+    if os.path.exists(png):
+        pg.display.set_icon(pg.image.load(png))  # icône de la fenêtre
+    start = sys.argv[1].removesuffix(".cart") if len(sys.argv) > 1 else "jeu"
+    start = os.path.basename(start)
+    old = "jeu.cart"
+    legacy = start == "jeu" and not os.path.exists(cart_path(start)) and os.path.exists(old)
+    if not load(start, old if legacy else None):
+        error = message
+        load("recuperation")
+        message = error
 
 clock = pg.time.Clock()
-while True:
+while not PLAYER:
     for e in pg.event.get():
         if e.type == pg.QUIT:
             save()  # sauvegarde automatique en quittant
@@ -1380,6 +1929,9 @@ while True:
             ctrl = e.mod & (pg.KMOD_CTRL | pg.KMOD_META)  # Cmd sur macOS
             if mode == "run":
                 keys_hit.add(e.key)
+            if e.key == pg.K_ESCAPE and mode == "carts" and (menu or dialog or browser):
+                close_popups()
+                continue
             if e.key == pg.K_ESCAPE and mode == "sprites" and (points or drag):
                 cancel_shape()
                 continue
@@ -1408,13 +1960,18 @@ while True:
         elif e.type == pg.TEXTINPUT and mode == "code":
             type_text(e.text)
         elif e.type == pg.TEXTINPUT and mode == "carts":
-            typed = (typed + e.text)[:40]
+            carts_text(e.text)
+        elif e.type == pg.MOUSEWHEEL and mode == "carts" and e.y:
+            ui_wheel(e.y)
         elif e.type == pg.MOUSEBUTTONDOWN:
             hit = [n for n, r in BUTTONS if r.collidepoint(e.pos)]
             if mode == "run" and not hit and e.button in (1, 2, 3):
                 clicks.add(e.button - 1)
             if hit and e.button == 1:
                 click_button(hit[0])
+            elif mode in ("carts", "export"):
+                if e.button in (1, 3):
+                    ui_click(e.pos)
             elif mode == "son":
                 sound_press(e.pos, e.button)
             elif mode == "sprites" and shape_press(e.pos, e.button):
@@ -1445,15 +2002,14 @@ while True:
     keys_hit.clear()
     clicks.clear()
     repeat_speed()
-    check_export()
 
     win.fill(PAL[0])
     if mode == "run":
         win.blit(pg.transform.scale(screen, (768, 768)), (0, 32))
     else:
-        if mode != "carts":
+        if mode not in ("carts", "export"):
             win.fill(ORANGE, (0, 32, 768, 740))
-        {"code": draw_code, "sprites": draw_sprites, "carts": draw_carts, "son": draw_sound}[mode]()
+        {"code": draw_code, "sprites": draw_sprites, "carts": draw_carts, "export": draw_export, "son": draw_sound}[mode]()
         if mode == "code" and sugg:
             draw_popup()
         win.fill(PAL[1], (0, 772, 768, 28))
@@ -1461,7 +2017,10 @@ while True:
         hint = SIGNATURES.get(calls[-1]) if calls else None
         if mode == "sprites" and tool == "Lignes":
             hint = "Clic : point | 1er point : fermer | clic droit : valider | Échap"
-        label((hint or message)[:75], 8, 776, 10)
+        save_key = "Cmd+S : sauver" if sys.platform == "darwin" else "Ctrl+S : sauver"
+        width = font.size(save_key)[0]
+        label(fit_start(hint or message, 768 - width - 32), 8, 776, 10)
+        label(save_key, 760 - width, 776, 7)
     draw_toolbar()
     pg.display.flip()
     # éditeurs à 60 images/s ; le jeu garde sa cadence de 30

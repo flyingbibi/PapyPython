@@ -17,6 +17,23 @@ python = os.path.join(ENV, "Scripts", "python.exe") if windows else os.path.join
 subprocess.check_call([python, "-m", "pip", "install", "pygame-ce", "pyinstaller"])
 
 source = os.path.join(ROOT, "console.py")
+
+# lecteur web intégré : l'export HTML fonctionne alors sans Python
+web = []
+try:
+    subprocess.check_call([python, "-m", "pip", "install", "pygbag"])
+    app = os.path.join(ROOT, "webbuild", "papygame")
+    os.makedirs(app, exist_ok=True)
+    shutil.copy(source, os.path.join(app, "main.py"))
+    with open(os.path.join(app, "game.cart"), "w") as f:
+        f.write("{}")  # remplacé à chaque export
+    subprocess.check_call([python, "-m", "pygbag", "--icon", os.path.join(ROOT, "icon.png"),
+                           "--build", app], timeout=300)
+    archive = shutil.make_archive(os.path.join(ROOT, "webbuild", "web"), "zip",
+                                  os.path.join(app, "build", "web"))
+    web = ["--add-data", archive + os.pathsep + "players"]
+except (OSError, subprocess.SubprocessError) as e:
+    print("Lecteur web non intégré :", e)
 # Windows et macOS intègrent l'icône au fichier ; ailleurs, seule la fenêtre l'a
 icon = os.path.join(ROOT, "icon.ico" if windows else "icon.icns")
 options = ["--icon", icon] if mac or windows else []
@@ -25,7 +42,7 @@ subprocess.check_call([
     "--onedir" if mac else "--onefile",
     "--add-data", source + os.pathsep + ".",  # nécessaire pour les exports
     "--add-data", os.path.join(ROOT, "icon.png") + os.pathsep + ".",
-    *options, "--name", name, source])
+    *web, *options, "--name", name, source])
 
 if mac:  # une .app est un dossier : on la livre dans un seul zip
     app = os.path.join("dist", name + ".app")
@@ -33,5 +50,6 @@ if mac:  # une .app est un dossier : on la livre dans un seul zip
     shutil.rmtree(app)
     shutil.rmtree(os.path.join("dist", name))
 shutil.rmtree("build", ignore_errors=True)
+shutil.rmtree("webbuild", ignore_errors=True)
 os.remove(name + ".spec")
 print("Terminé, voir le dossier dist :", os.listdir("dist"))
